@@ -1,0 +1,158 @@
+name: Sync Upstream Releases
+
+on:
+  schedule:
+    # Check upstream every hour
+    - cron: '0 * * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Specific upstream release tag to sync (leave empty for latest)'
+        required: false
+        default: ''
+        type: string
+      include_prerelease:
+        description: 'Include prereleases when auto-selecting latest release'
+        required: false
+        default: false
+        type: boolean
+      force:
+        description: 'Force re-upload all assets even if already present'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-releases
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Lee-xeo/Claude-Cage
+
+jobs:
+  sync-release:
+    if: github.repository != 'Lee-xeo/Claude-Cage'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Sync default branch with upstream (best effort)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEFAULT_BRANCH=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.default_branch')
+          echo "Attempting to sync branch '${DEFAULT_BRANCH}' with upstream..."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch="${DEFAULT_BRANCH}" || \
+            echo "::notice::Skipped branch sync (branch may have local changes or workflow updates)."
+
+      - name: Sync upstream release and assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_INCLUDE_PRERELEASE: ${{ inputs.include_prerelease }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          # 1. Fetch target release metadata from upstream
+          if [ -n "${INPUT_TAG}" ]; then
+            echo "Fetching upstream release for tag: ${INPUT_TAG}"
+            gh api "repos/${UPSTREAM_REPO}/releases/tags/${INPUT_TAG}" > "${WORKDIR}/upstream.json"
+          elif [ "${INPUT_INCLUDE_PRERELEASE}" = "true" ]; then
+            echo "Fetching latest upstream release (including prereleases)..."
+            gh api "repos/${UPSTREAM_REPO}/releases?per_page=10" \
+              --jq 'map(select(.draft == false)) | .[0]' > "${WORKDIR}/upstream.json"
+          else
+            echo "Fetching latest stable upstream release..."
+            gh api "repos/${UPSTREAM_REPO}/releases/latest" > "${WORKDIR}/upstream.json"
+          fi
+
+          TAG=$(jq -r '.tag_name // empty' "${WORKDIR}/upstream.json")
+          if [ -z "$TAG" ]; then
+            echo "No upstream release found."
+            exit 0
+          fi
+
+          TITLE=$(jq -r '.name // .tag_name' "${WORKDIR}/upstream.json")
+          PRERELEASE=$(jq -r '.prerelease' "${WORKDIR}/upstream.json")
+          HTML_URL=$(jq -r '.html_url' "${WORKDIR}/upstream.json")
+          jq -r '.body // ""' "${WORKDIR}/upstream.json" > "${WORKDIR}/body.md"
+          printf "\n\n---\n> Synced automatically from [%s %s](%s)\n" "${UPSTREAM_REPO}" "${TAG}" "${HTML_URL}" >> "${WORKDIR}/body.md"
+
+          echo "Target upstream release: ${TAG} (${TITLE}), prerelease=${PRERELEASE}"
+
+          # 2. Check existing release in this repository
+          EXISTS=false
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > "${WORKDIR}/local.json" 2>/dev/null; then
+            EXISTS=true
+            echo "Release ${TAG} already exists in ${GITHUB_REPOSITORY}."
+          fi
+
+          # 3. Create or update release
+          if [ "$EXISTS" = "false" ]; then
+            echo "Creating release ${TAG}..."
+            CREATE_ARGS=(
+              release create "$TAG"
+              --repo "${GITHUB_REPOSITORY}"
+              --title "$TITLE"
+              --notes-file "${WORKDIR}/body.md"
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            elif [ -z "${INPUT_TAG}" ]; then
+              CREATE_ARGS+=(--latest)
+            fi
+            gh "${CREATE_ARGS[@]}"
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > "${WORKDIR}/local.json"
+          elif [ "${INPUT_FORCE}" = "true" ]; then
+            echo "Updating release metadata for ${TAG}..."
+            EDIT_ARGS=(
+              release edit "$TAG"
+              --repo "${GITHUB_REPOSITORY}"
+              --title "$TITLE"
+              --notes-file "${WORKDIR}/body.md"
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              EDIT_ARGS+=(--prerelease)
+            else
+              EDIT_ARGS+=(--prerelease=false)
+            fi
+            gh "${EDIT_ARGS[@]}"
+          fi
+
+          # 4. Sync missing or changed assets one by one
+          ASSET_COUNT=$(jq '.assets | length' "${WORKDIR}/upstream.json")
+          echo "Upstream release has ${ASSET_COUNT} asset(s)."
+
+          UPLOADED=0
+          SKIPPED=0
+          if [ "$ASSET_COUNT" -gt 0 ]; then
+            for i in $(seq 0 $((ASSET_COUNT - 1))); do
+              ASSET_NAME=$(jq -r ".assets[$i].name" "${WORKDIR}/upstream.json")
+              ASSET_SIZE=$(jq -r ".assets[$i].size" "${WORKDIR}/upstream.json")
+              ASSET_URL=$(jq -r ".assets[$i].browser_download_url" "${WORKDIR}/upstream.json")
+
+              LOCAL_SIZE=$(jq -r --arg name "$ASSET_NAME" '(.assets // []) | map(select(.name == $name)) | .[0].size // -1' "${WORKDIR}/local.json")
+
+              if [ "${INPUT_FORCE}" != "true" ] && [ "$LOCAL_SIZE" = "$ASSET_SIZE" ]; then
+                echo "Skipping already synced asset: ${ASSET_NAME} (${ASSET_SIZE} bytes)"
+                SKIPPED=$((SKIPPED + 1))
+                continue
+              fi
+
+              echo "Downloading ${ASSET_NAME} (${ASSET_SIZE} bytes)..."
+              curl -fSL --retry 3 --retry-delay 5 -o "${WORKDIR}/${ASSET_NAME}" "${ASSET_URL}"
+
+              echo "Uploading ${ASSET_NAME} to ${GITHUB_REPOSITORY} release ${TAG}..."
+              gh release upload "$TAG" "${WORKDIR}/${ASSET_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber
+              rm -f "${WORKDIR}/${ASSET_NAME}"
+              UPLOADED=$((UPLOADED + 1))
+            done
+          fi
+
+          echo "Sync complete for ${TAG}: uploaded=${UPLOADED}, skipped=${SKIPPED}."
