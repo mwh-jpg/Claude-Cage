@@ -2,15 +2,27 @@ import assert from "node:assert/strict";
 import { createWorkbench } from "./workbench-fixture.mjs";
 import { startDisplay } from "./rfb-wire-fixture.mjs";
 
+let updateTab, onReload;
 const display = await startDisplay(process.env.CAGE_UI_URL || "http://127.0.0.1:5198", {
   onTabs(id, send) {
     const item = instances.find(entry => entry.id === id);
+    updateTab = props => send(Buffer.from(JSON.stringify({
+      tabs: [{ id, kind: "web", url: item.url, ...props }], active: id,
+    }) + "\n"));
     const snapshot = Buffer.from(JSON.stringify({
       tabs: [{ id, kind: "web", title: item.label + " · 示例网页", url: item.url }], active: id,
     }) + "\n");
     send(snapshot.subarray(0, snapshot.indexOf("页") + 1));
     send(snapshot.subarray(snapshot.indexOf("页") + 1));
-    return raw => commands.push({ instance: id, ...JSON.parse(raw.toString()) });
+    return raw => {
+      const command = { instance: id, ...JSON.parse(raw.toString()) };
+      if (command.action === "history") {
+        const row = { url: item.url + "read", title: item.label + "阅读记录", lastVisitTime: Date.now() };
+        const items = row.title.includes(command.history.query) ? [row] : [];
+        send(Buffer.from(JSON.stringify({ requestId: command.requestId, history: { items } }) + "\n"));
+      } else if (command.action === "reload") onReload(command);
+      else commands.push(command);
+    };
   },
 });
 const instances = ["1234567890abcdef12345678", "1234567890abcdef12345679"].map((id, i) => ({
@@ -61,6 +73,23 @@ try {
     return pane.locator("canvas").elementHandle();
   }
   const original = await select(0);
+  const pane = page.locator(".account-desktop-pane:visible");
+  const size = await pane.locator("canvas").boundingBox();
+  updateTab({ loading: true });
+  await pane.getByText("正在连接…", { exact: true }).first().waitFor();
+  updateTab({ failure: "netTimeout" });
+  const notice = pane.getByRole("alert");
+  await notice.getByText("连接超时").waitFor();
+  assert.equal(await pane.locator(".address-bar input").inputValue(), instances[0].url);
+  assert.deepEqual(await pane.locator("canvas").boundingBox(), size);
+  const reload = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Missing reload command")), 3000);
+    onReload = command => { clearTimeout(timer); resolve(command); };
+  });
+  await notice.getByRole("button", { name: "重新加载网页" }).click();
+  assert.deepEqual(await reload, { instance: instances[0].id, id: instances[0].id, action: "reload" });
+  updateTab({ title: "恢复成功" });
+  await notice.waitFor({ state: "hidden" });
   await page.locator(".account-desktop-screen textarea").focus();
   await page.keyboard.down("ArrowLeft");
   await select(1);
@@ -85,6 +114,17 @@ try {
   assert.deepEqual(commands.map(c => [c.instance, c.id, c.action]), ["new", "close", "navigate"].map(a => [instances[1].id, instances[1].id, a]));
   assert.equal(commands[0].url, state.settings.browser_home_url);
   assert.equal(commands[2].url, "https://account.invalid/");
+  await menu.click();
+  await shown.getByRole("menuitem", { name: "浏览历史" }).click();
+  const history = page.getByRole("dialog", { name: "浏览历史" });
+  await history.getByText("工作阅读记录").waitFor();
+  assert.deepEqual(await shown.locator("canvas").boundingBox(), before);
+  await history.getByRole("textbox").fill("个人");
+  await history.getByText("没有匹配的历史记录").waitFor();
+  await history.getByRole("textbox").fill("工作");
+  await history.getByText("工作阅读记录").click();
+  await history.waitFor({ state: "hidden" });
+  assert.deepEqual(commands.at(-1), { instance: instances[1].id, action: "new", id: instances[1].id, url: instances[1].url + "read" });
   assert.deepEqual(display.stats.keys.filter(k => k.symbol === 0xff51).map(k => k.down), [true, false],
     "the previous account must release held keys on switch");
   await page.evaluate(id => document.addEventListener("click", () => {
@@ -102,6 +142,18 @@ try {
   assert.equal(starts.length, 0, "selecting a running browser launched another job");
   assert.equal(display.stats.connections, 2, "switching back reconnected the display");
   assert.ok(await original.isVisible(), "the original canvas was discarded");
+  await page.keyboard.press(await page.evaluate(() => /Mac/i.test(navigator.platform)) ? "Meta+y" : "Control+h");
+  await history.getByText("个人阅读记录").waitFor();
+  assert.equal(await history.getByText("工作阅读记录").count(), 0);
+  await page.keyboard.press("Escape");
+  await history.waitFor({ state: "hidden" });
+  assert.ok(await menu.evaluate(node => document.activeElement === node));
+  await shown.locator(".address-bar input").fill("个人阅读");
+  const suggestions = shown.getByRole("listbox", { name: "地址栏建议" });
+  await suggestions.getByText("个人阅读记录").waitFor();
+  assert.equal(await suggestions.getByText("工作阅读记录").count(), 0);
+  await page.keyboard.press("Escape");
+  await shown.locator("canvas").click();
   await page.waitForFunction(() => document.activeElement.closest(".account-desktop-pane[data-focused=true] .account-desktop-screen") !== null);
   await page.locator("#desktop-pane-" + instances[1].id + " canvas").waitFor({ state: "detached", timeout: 9000 });
   assert.ok(await original.isVisible());
