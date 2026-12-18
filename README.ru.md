@@ -149,9 +149,7 @@ export DISABLE_ERROR_REPORTING=1
 
 Проект быстро развивается. Присоединяйтесь к группе сообщества, чтобы поделиться отзывами; сопровождающие сообщества приветствуются.
 
-| QQ group · 273237690 | WeChat |
-| :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+WeChat: `oai66688`
 
 [Telegram](https://t.me/claude_cage)
 
